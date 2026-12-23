@@ -1,5 +1,7 @@
 # Deckpath
 
+**[Open the web app](https://xorgol.github.io/deckpath/)**
+
 Open any Anki deck and learn it as a path of short, Duolingo-style lessons. Everything runs in the browser: decks are never uploaded, and progress is saved on your device.
 
 - Opens `.apkg` and `.colpkg` files, in both the current and the older Anki formats, with images and audio.
