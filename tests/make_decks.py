@@ -20,6 +20,24 @@ add("Mixed::4 Long", "Basic", ["Explain photosynthesis", "Plants turn light, wat
 add("Mixed::4 Long", "Basic", ["Say it", "the quick brown fox jumps"])
 evil = '<img src=x onerror="window.PWNED=1"><script>window.PWNED=1</script><svg onload="window.PWNED=1"></svg><a href="javascript:window.PWNED=1">click</a><iframe srcdoc="<script>parent.PWNED=1</script>"></iframe>'
 for i in range(5): add("Mixed::5 Hostile", "Basic", [f"hostile {i} {evil}", f"&lt;img src=x onerror=window.PWNED=1&gt; {i}{evil}"])
+# formulas in every notation Anki has used, and image occlusion
+maths = [(r"Derivative of \(x^2\)", r"\(2x\)"), (r"\[\int_0^1 x\,dx\]", r"\(\frac{1}{2}\)"), ("[$]a &lt; b[/$] means", "[$$]b > a[/$$]"), (r"[latex]$\sqrt{x^2}$[/latex]", r"\(|x|\)"),
+         (r"Water", r"\(\ce{H2O}\)"), (r"Cube root of \(-1\)", "-1"), (r"Broken \(\frac{1\)", r"\(\href{javascript:alert(1)}{x}\)")]
+for q, a in maths: add("Mixed::6 Maths", "Basic", [q, a])
+add("Mixed::6 Maths", "Cloze", [r"\(e^{i\pi} + 1 = {{c1::0}}\) by {{c2::Euler::who}}, so \({{c3::e^{i\pi} }} = -1\)", ""])
+png(os.path.join(tmp, "map.png"), (150, 190, 220)); col.add_image_occlusion_notetype()
+def occlude(shapes, header, extra):
+    col.decks.select(col.decks.id("Mixed::7 Pictures")); col.decks.set_current(col.decks.id("Mixed::7 Pictures"))
+    col.add_image_occlusion_note(notetype_id=col.models.by_name("Image Occlusion")["id"], image_path=os.path.join(tmp, "map.png"), occlusions=shapes, header=header, back_extra=extra, tags=[])
+occlude("{{c1::image-occlusion:rect:left=.1:top=.1:width=.3:height=.2:oi=1}}<br>{{c2::image-occlusion:ellipse:left=.5:top=.5:rx=.15:ry=.2:oi=1}}<br>{{c3::image-occlusion:polygon:left=.6:top=.1:points=.6,.1 .9,.1 .75,.4:oi=1}}<br>{{c0::image-occlusion:text:left=.1:top=.7:text=a\\:b:scale=1:fs=.12:oi=1}}<br>", "Hide all", "Extra note")
+occlude("{{c1::image-occlusion:rect:left=.2:top=.2:width=.3:height=.2:angle=1250}}<br>{{c2::image-occlusion:rect:left=.6:top=.6:width=.2:height=.2}}<br>", "Hide one", "")
+io = col.models.new("Image Occlusion Enhanced")
+for name in ["ID (hidden)", "Header", "Image", "Question Mask", "Footer", "Remarks", "Sources", "Extra 1", "Extra 2", "Answer Mask", "Original Mask"]: col.models.add_field(io, col.models.new_field(name))
+t = col.models.new_template("IO Card"); t["qfmt"] = "{{Image}}{{Question Mask}}"; t["afmt"] = "{{Image}}{{Answer Mask}}{{Header}}"; col.models.add_template(io, t); col.models.add(io)
+def svg(n, body): open(os.path.join(tmp, n), "w").write(f'<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40">{body}</svg>'); return col.media.add_file(os.path.join(tmp, n))
+qm = svg("q.svg", '<rect x="5" y="5" width="20" height="10" fill="#ff7e7e"/><rect x="35" y="20" width="20" height="10" fill="#ffeba2"/>'); am = svg("a.svg", '<rect x="35" y="20" width="20" height="10" fill="#ffeba2"/>')
+im = col.media.add_file(os.path.join(tmp, "map.png")); n = col.new_note(col.models.by_name("Image Occlusion Enhanced"))
+n["ID (hidden)"], n["Header"], n["Image"], n["Question Mask"], n["Answer Mask"], n["Remarks"] = "id-ao-1", "Add-on", f'<img src="{im}">', f'<img src="{qm}">', f'<img src="{am}">', "Remark"; col.add_note(n, col.decks.id("Mixed::7 Pictures"))
 did = col.decks.id("Mixed")
 for legacy in (False, True):
     col.export_anki_package(out_path=os.path.join(out, "legacy.apkg" if legacy else "modern.apkg"), limit=DeckIdLimit(did),

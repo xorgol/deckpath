@@ -13,7 +13,12 @@ function h(tag, props, ...kids) {
 const btn = (t, fn, ghost) => h(ghost ? 'button.btn.ghost' : 'button.btn', { type: 'button', onclick: fn }, t);
 const shuffle = a => { a = [...a]; for (let i = a.length - 1; i > 0; i--) { const j = Math.random() * (i + 1) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; };
 const plain = s => s.normalize('NFKC').toLowerCase().replace(/[’`´]/g, "'").replace(/\s+/g, ' ').trim();
-const fold = s => plain(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').normalize('NFC').replace(/[^\p{L}\p{N}\p{M}]/gu, '') || plain(s);
+const fold = s => {
+  if (Apkg.hasMath(s)) return plain(s);
+  if (/\d/.test(s)) return plain(s).replace(/[−–]/g, '-').replace(/\s+/g, '').replace(/[.,;:!?]+$/, '');   // keep signs and decimals: -1 is not 1
+  return foldWords(s);
+};
+const foldWords = s => plain(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').normalize('NFC').replace(/[^\p{L}\p{N}\p{M}]/gu, '') || plain(s);
 const dayKey = (n = 0) => { const d = new Date(); d.setDate(d.getDate() + n); return d.toLocaleDateString('sv'); };
 const count = (n, one, many = one + 's') => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
 const show = (...kids) => { app.replaceChildren(...kids.flat().filter(Boolean)); window.scrollTo(0, 0); };
@@ -29,7 +34,45 @@ const loadImg = (pkg, el, n) => { pkg.media.url(n).then(u => { if (u) el.src = u
 let audio;
 async function play(pkg, n) { const u = await pkg.media.url(n); if (!u) return; audio?.pause(); audio = new Audio(u); audio.play().catch(() => {}); }
 const playBtn = (pkg, sounds) => sounds.filter(pkg.media.has).slice(0, 2).map(s => h('button.play', { type: 'button', onclick: e => { e.stopPropagation(); play(pkg, s); } }, '▶ Listen'));
-const rich = (pkg, f, cls = '') => h('div.rich' + cls, null, f.text, f.imgs.slice(0, 3).map(n => loadImg(pkg, h('img', { alt: '' }), n)), playBtn(pkg, f.sounds));
+/* Text with its formulas rendered. Falls back to the source if KaTeX is unavailable or rejects it. */
+function rt(text) {
+  if (!Apkg.hasMath(text)) return text;
+  const out = h('span.tex'); let at = 0;
+  for (const m of text.matchAll(Apkg.MATH)) {
+    out.append(text.slice(at, m.index)); at = m.index + m[0].length; const el = h('span');
+    try { katex.render(m[1] ?? m[2], el, { displayMode: m[2] != null, throwOnError: true, strict: 'ignore', trust: false, maxSize: 20, maxExpand: 500 }); } catch { el.textContent = m[0]; }
+    out.append(el);
+  }
+  out.append(text.slice(at)); return out;
+}
+let mathReady;
+const needMath = () => mathReady ||= new Promise(ok => {
+  document.head.append(h('link', { rel: 'stylesheet', href: 'vendor/katex/katex.min.css' }));
+  const load = src => new Promise((y, n) => document.head.append(h('script', { src, onload: y, onerror: n })));
+  load('vendor/katex/katex.min.js').then(() => load('vendor/katex/mhchem.min.js')).then(ok, ok);
+});
+async function readDeck(blob) { const pkg = await Apkg.read(blob); if (pkg.math) await needMath(); return pkg; }
+
+/* A picture with its occlusion shapes (or the add-on's mask picture) laid over it. */
+function occluded(pkg, io) {
+  const img = loadImg(pkg, h('img', { alt: 'Picture with a hidden area' }), io.img), box = h('div.occ', null, img);
+  if (io.mask) box.append(loadImg(pkg, h('img.mask', { alt: '' }), io.mask));
+  if (io.marks) img.addEventListener('load', () => {
+    const W = img.naturalWidth || 1000, H = img.naturalHeight || 1000, n = v => { const x = parseFloat(v); return Number.isFinite(x) ? x : 0; };
+    const el = (t, a) => { const e = document.createElementNS('http://www.w3.org/2000/svg', t); for (const [k, v] of Object.entries(a)) e.setAttribute(k, v); return e; };
+    const svg = el('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+    for (const { s, active } of [...io.marks].sort((a, b) => a.active - b.active)) {
+      const x = n(s.left) * W, y = n(s.top) * H, common = { class: active ? io.side === 'q' ? 'hide' : 'shown' : 'other', transform: `rotate(${n(s.angle) / 10000 * 360} ${x} ${y})` };
+      if (s.kind === 'rect') svg.append(el('rect', { x, y, width: Math.max(0, n(s.width) * W), height: Math.max(0, n(s.height) * H), ...common }));
+      else if (s.kind === 'ellipse') svg.append(el('ellipse', { cx: x + n(s.rx) * W, cy: y + n(s.ry) * H, rx: Math.max(0, n(s.rx) * W), ry: Math.max(0, n(s.ry) * H), ...common }));
+      else if (s.kind === 'polygon') svg.append(el('polygon', { points: (s.points || '').split(' ').map(p => { const [a, b] = p.split(','); return `${n(a) * W},${n(b) * H}`; }).join(' '), ...common }));
+      else if (s.kind === 'text') { const size = (n(s.fs) || .05) * (n(s.scale) || 1) * H, t = el('text', { x, y, 'font-size': size, 'dominant-baseline': 'hanging', ...common, class: 'label' }); t.textContent = s.text || ''; svg.append(t); }
+    }
+    box.append(svg);
+  }, { once: true });
+  return box;
+}
+const rich = (pkg, f, cls = '') => h('div.rich' + cls, null, rt(f.text), f.io ? occluded(pkg, f.io) : f.imgs.slice(0, 3).map(n => loadImg(pkg, h('img', { alt: '' }), n)), playBtn(pkg, f.sounds));
 const prompt_ = f => rich(K.pkg, f, '.prompt' + (f.text.length > 90 ? '.long' : ''));
 
 // ---------- start screen ----------
@@ -82,7 +125,7 @@ const fromFile = f => open_(f, f.name);
 async function open_(blob, filename, url, preset) {
   await busy('Reading the deck…');
   try {
-    const pkg = await Apkg.read(blob), base = filename.replace(/\.(apkg|colpkg)$/i, '').replace(/_/g, ' ') || 'My deck';
+    const pkg = await readDeck(blob), base = filename.replace(/\.(apkg|colpkg)$/i, '').replace(/_/g, ' ') || 'My deck';
     const id = `${pkg.title || base}|${pkg.types.map(t => t.id).sort().join()}`, old = await store('courses', 'readonly', s => s.get(id)).catch(() => null);
     const cfg = Object.fromEntries(pkg.types.map(t => [t.id, Apkg.guess(t, pkg.notes)]));
     C = old || { id, title: preset?.title || pkg.title || base, hue: preset?.hue ?? 264, cfg, done: {}, srs: {}, xp: 0, streak: 0, last: '', lessons: 0 };
@@ -95,7 +138,7 @@ async function open_(blob, filename, url, preset) {
 }
 async function openCourse(c) {
   await busy('Opening your course…');
-  try { const blob = await store('files', 'readonly', s => s.get(c.id)); if (!blob) return home('The file of this course is no longer in this browser. Open the deck again: your progress is kept.'); C = c; C.used = Date.now(); K = { pkg: await Apkg.read(blob), kept: true }; build(); saveCourse(); learn(); }
+  try { const blob = await store('files', 'readonly', s => s.get(c.id)); if (!blob) return home('The file of this course is no longer in this browser. Open the deck again: your progress is kept.'); C = c; C.used = Date.now(); K = { pkg: await readDeck(blob), kept: true }; build(); saveCourse(); learn(); }
   catch (e) { console.error(e); home(explain(e)); }
 }
 
@@ -109,7 +152,7 @@ function setup(pkg) {
     const draw = () => ex.replaceChildren(...(c.on ? Apkg.items({ ...pkg, notes: notes.slice(0, 40) }, cfg).slice(0, 3).map(i => h('div.ex', null, rich(pkg, i.q), rich(pkg, i.a))) : []));
     const sel = key => { const s = h('select', { onchange: e => { c[key] = +e.target.value; draw(); } }, t.fields.map((f, i) => h('option', { value: i, selected: c[key] === i }, f))); return s; };
     const q = sel('q'), a = t.cloze ? null : sel('a');
-    const body = h('div', { hidden: !c.on }, h('div.two', null, h('label.f', null, t.cloze ? 'Text with blanks' : 'Question', q), a && h('label.f', null, 'Answer', a)),
+    const body = t.io ? h('div', { hidden: !c.on }, h('p.note', null, 'Picture cards: name the covered area, then reveal it.'), ex) : h('div', { hidden: !c.on }, h('div.two', null, h('label.f', null, t.cloze ? 'Text with blanks' : 'Question', q), a && h('label.f', null, 'Answer', a)),
       a && h('button.play', { type: 'button', onclick: () => { [c.q, c.a] = [c.a, c.q]; q.value = c.q; a.value = c.a; draw(); } }, 'Swap question and answer'), ex);
     const on = h('input', { type: 'checkbox', checked: c.on, onchange: e => { c.on = e.target.checked; body.hidden = !c.on; draw(); } });
     draw();
@@ -174,19 +217,19 @@ function distractors(it, side) {
   const other = side === 'a' ? 'q' : 'a', pool = K.pool.get(it.mid + !!it.cloze), at = pool.indexOf(it), near = pool.slice(Math.max(0, at - 25), at + 25), cand = new Set(near);
   for (let i = 0; i < 80; i++) cand.add(pool[Math.random() * pool.length | 0]);
   const seen = new Set([fold(it[side].text)]), me = fold(it[other].text), out = [];
-  const list = shuffle(cand).map(o => [o, Math.abs(o[side].text.length - it[side].text.length) + Math.random() * 6]).sort((a, b) => a[1] - b[1]);
+  const list = shuffle(cand).map(o => [o, Math.abs(o[side].text.length - it[side].text.length) + Math.random() * 6 + (Apkg.hasMath(o[side].text) !== Apkg.hasMath(it[side].text) ? 200 : 0)]).sort((a, b) => a[1] - b[1]);
   for (const [o] of list) { const f = fold(o[side].text); if (!textOnly(o[side]) || o[side].text.length > 120 || seen.has(f) || (me && fold(o[other].text) === me)) continue; seen.add(f); out.push(o); if (out.length === 3) break; }
   return out;
 }
 const canChoose = it => textOnly(it.a) && it.a.text.length <= 120 && distractors(it, 'a').length > 0;
 const canReverse = it => !it.cloze && textOnly(it.a) && textOnly(it.q) && it.q.text.length <= 90 && it.a.text.length <= 120 && distractors(it, 'q').length > 0;
-const canType = it => textOnly(it.a) && it.a.text.length <= 26 && words(it.a.text).length <= 3;
-const canTile = it => textOnly(it.a) && it.a.text.length <= 80 && words(it.a.text).length >= 3 && words(it.a.text).length <= 10;
+const canType = it => textOnly(it.a) && !Apkg.hasMath(it.a.text) && it.a.text.length <= 26 && words(it.a.text).length <= 3;
+const canTile = it => textOnly(it.a) && !Apkg.hasMath(it.a.text) && it.a.text.length <= 80 && words(it.a.text).length >= 3 && words(it.a.text).length <= 10;
 const first = it => ({ k: canChoose(it) ? 'choose' : 'flip', it });
 function recall(it) { const ks = [canReverse(it) && 'reverse', canType(it) && 'type', canTile(it) && 'tiles'].filter(Boolean); return ks.length ? { k: ks[Math.random() * ks.length | 0], it } : first(it); }
 function accepted(it) {
   const src = [it.a.text, ...(it.q.text && !it.q.imgs.length && !it.q.sounds.length ? K.same.get(fold(it.q.text)) || [] : [])], out = new Set();
-  for (const s of src) for (const v of [s, s.replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')]) for (const p of [v, ...v.split(/[,;/\n]|\s+or\s+/)]) { if (!p.trim()) continue; out.add(p); out.add(p.trim().replace(/^(to|the|an?)\s+/i, '')); }
+  for (const s of src) for (const v of [s, s.replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')]) for (const p of [v, ...v.split(/(?<!\d)[,/]|[,/](?!\d)|[;\n]|\s+or\s+/)]) { if (!p.trim()) continue; out.add(p); out.add(p.trim().replace(/^(to|the|an?)\s+/i, '')); }
   return [...out].filter(x => x.trim());
 }
 function start(items, mode, lesson) {
@@ -213,7 +256,7 @@ function answer(ok, note) {
   if (ok) s.ok++; else { s.errors++; s.q.push({ ...c, retry: true }); }
   if (c.k === 'flip') return step();
   const go = btn('Continue', step), snd = it ? [...it.a.sounds, ...it.sounds] : [];
-  app.append(h(`div.fb.${ok ? 'ok' : 'no'}`, { role: 'status' }, h('div', null, h('div', null, h('h2', null, ok ? 'Correct' : 'Not quite'), it && (!ok || note) && h('p.more', null, note ? note + ' ' : 'Answer: ', h('b', null, c.k === 'reverse' ? it.q.text : it.a.text)), it?.extra.map(t => h('p.more', null, t)), playBtn(K.pkg, snd)), go)));
+  app.append(h(`div.fb.${ok ? 'ok' : 'no'}`, { role: 'status' }, h('div', null, h('div', null, h('h2', null, ok ? 'Correct' : 'Not quite'), it && (!ok || note) && h('p.more', null, note ? note + ' ' : 'Answer: ', h('b', null, rt(c.k === 'reverse' ? it.q.text : it.a.text))), it?.extra.map(t => h('p.more', null, rt(t))), playBtn(K.pkg, snd)), go)));
   if (snd[0]) play(K.pkg, snd[0]); go.focus({ preventScroll: true });
 }
 function finish() {
@@ -225,14 +268,14 @@ function finish() {
   show(h('div.end', null, h('h1', null, s.lesson ? 'Lesson complete' : 'Review complete'), h('p', null, `You earned ${xp} XP${s.errors ? '' : ' with no mistakes'}. ${C.streak > 1 ? `That is ${C.streak} days in a row.` : 'Come back tomorrow to start a streak.'}`), h('div.row', null, main, next && btn('Back to the path', learn, true)))); main.focus();
 }
 function choice(it, side, title) {
-  const opts = shuffle([it, ...distractors(it, side)]), bs = opts.map((o, i) => h('button.opt', { onclick: e => { if (session.locked) return; bs.forEach((b, j) => { b.disabled = true; if (opts[j] === it) b.classList.add('ok'); }); if (o !== it) e.currentTarget.classList.add('no'); answer(o === it); } }, h('kbd', { 'aria-hidden': 'true' }, String(i + 1)), h('span', null, o[side].text)));
+  const opts = shuffle([it, ...distractors(it, side)]), bs = opts.map((o, i) => h('button.opt', { onclick: e => { if (session.locked) return; bs.forEach((b, j) => { b.disabled = true; if (opts[j] === it) b.classList.add('ok'); }); if (o !== it) e.currentTarget.classList.add('no'); answer(o === it); } }, h('kbd', { 'aria-hidden': 'true' }, String(i + 1)), h('span', { 'data-t': o[side].text }, rt(o[side].text))));
   return h('div', null, h('p.ask', null, title), prompt_(side === 'a' ? it.q : { ...it.a, sounds: [] }), h('div.opts', null, bs));
 }
 const kinds = {
-  intro: ({ it }) => { const b = btn('Got it', () => { if (session.locked) return; session.locked = true; session.ok++; step(); }); b.classList.add('main'); return h('div', null, h('p.ask', null, 'New card'), h('div.intro', null, prompt_(it.q), rich(K.pkg, it.a, '.answer'), it.extra.map(t => h('p.more.note', null, t)), playBtn(K.pkg, it.sounds)), b); },
+  intro: ({ it }) => { const b = btn('Got it', () => { if (session.locked) return; session.locked = true; session.ok++; step(); }); b.classList.add('main'); return h('div', null, h('p.ask', null, 'New card'), h('div.intro', null, it.q.io ? it.q.text && prompt_({ text: it.q.text, imgs: [], sounds: it.q.sounds }) : prompt_(it.q), rich(K.pkg, it.a, '.answer'), it.extra.map(t => h('p.more.note', null, rt(t))), playBtn(K.pkg, it.sounds)), b); },
   choose: ({ it }) => choice(it, 'a', it.cloze ? 'Fill in the blank' : 'Choose the answer'),
   reverse: ({ it }) => choice(it, 'q', 'Which one matches?'),
-  flip: ({ it }) => { const box = h('div'), b = btn('Show answer', () => { box.replaceChildren(h('div.intro', null, rich(K.pkg, it.a, '.answer'), it.extra.map(t => h('p.more.note', null, t))), h('p.ask', null, 'Did you know it?'), h('div.row', null, btn('Yes', () => answer(true)), btn('Not yet', () => answer(false), true))); box.querySelector('.btn').focus(); }); b.classList.add('main'); box.append(b); return h('div', null, h('p.ask', null, 'Recall the answer'), prompt_(it.q), box); },
+  flip: ({ it }) => { const box = h('div'), b = btn('Show answer', () => { box.replaceChildren(h('div.intro', null, rich(K.pkg, it.a, '.answer'), it.extra.map(t => h('p.more.note', null, rt(t)))), h('p.ask', null, 'Did you know it?'), h('div.row', null, btn('Yes', () => answer(true)), btn('Not yet', () => answer(false), true))); box.querySelector('.btn').focus(); }); b.classList.add('main'); box.append(b); return h('div', null, h('p.ask', null, it.q.io ? 'What is under the red shape?' : 'Recall the answer'), prompt_(it.q), box); },
   type: ({ it }) => { const inp = h('input.field.typed', { 'aria-label': 'Your answer', autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false' });
     return h('form', { onsubmit: e => { e.preventDefault(); if (session.locked || !inp.value.trim()) return; const ok = accepted(it), v = inp.value, hit = ok.some(x => fold(x) === fold(v)); inp.disabled = true; answer(hit, hit && !ok.some(x => plain(x) === plain(v)) ? 'Mind the spelling:' : ''); } }, h('p.ask', null, it.cloze ? 'Type the missing word' : 'Type the answer'), prompt_(it.q), inp, h('div.row', null, h('button.btn', null, 'Check'), btn("I don't know", () => { inp.disabled = true; answer(false); }, true))); },
   tiles: ({ it }) => { const right = words(it.a.text), have = new Set(right.map(fold)), wrong = [...new Set(distractors(it, 'a').flatMap(o => words(o.a.text)))].filter(w => !have.has(fold(w))).slice(0, 3), picked = [], slot = h('div.slot.tiles', { role: 'group', 'aria-label': 'Your answer' });
@@ -241,7 +284,7 @@ const kinds = {
     const bank = h('div.tiles.bank', { style: 'margin-bottom:24px' }, shuffle([...right, ...wrong]).map(t => { const b = h('button.tile', { onclick: () => { picked.push(b); b.disabled = true; draw(); } }, t); return b; }));
     return h('div', null, h('p.ask', null, 'Build the answer'), prompt_(it.q), slot, bank, check); },
   match: ({ its }) => { let sel = null, left = its.length; const mk = (it, side) => { const b = h('button.opt', { onclick: () => { if (session.locked) return; if (!sel || sel.side === side) { sel?.b.classList.remove('sel'); sel = sel?.b === b ? null : { b, it, side }; sel?.b.classList.add('sel'); return; }
-      const o = sel; sel = null; o.b.classList.remove('sel'); if (o.it === it) { [b, o.b].forEach(x => { x.disabled = true; x.classList.add('ok', 'gone'); }); if (!--left) answer(true); } else [b, o.b].forEach(x => { x.classList.add('no'); setTimeout(() => x.classList.remove('no'), 500); }); } }, it[side].text); return b; };
+      const o = sel; sel = null; o.b.classList.remove('sel'); if (o.it === it) { [b, o.b].forEach(x => { x.disabled = true; x.classList.add('ok', 'gone'); }); if (!--left) answer(true); } else [b, o.b].forEach(x => { x.classList.add('no'); setTimeout(() => x.classList.remove('no'), 500); }); } }, h('span', { 'data-t': it[side].text }, rt(it[side].text))); return b; };
     return h('div', null, h('p.ask', null, 'Match the pairs'), h('div.pairs', null, h('div', null, shuffle(its).map(i => mk(i, 'q'))), h('div', null, shuffle(its).map(i => mk(i, 'a'))))); },
 };
 document.addEventListener('keydown', e => { if (!session?.cur || session.locked || dlg.open || e.ctrlKey || e.metaKey || e.altKey || !['choose', 'reverse'].includes(session.cur.k)) return; if (/^[1-4]$/.test(e.key)) app.querySelectorAll('.opts .opt')[e.key - 1]?.click(); });

@@ -76,11 +76,13 @@ const Apkg = (() => {
         .filter(r => types.has(r[1])).map(([guid, mid, flds, did]) => ({ guid: String(guid), mid, fields: String(flds).split('\x1f'), did }));
       if (!notes.length) throw new DeckError('This deck has no notes in it.');
       const used = new Set(notes.map(n => n.did)), paths = [...used].map(d => decks.get(d) || ['Deck']);
+      for (const t of types.values()) t.io = occlusionKind(t, notes);
+      const math = notes.some(n => n.fields.some(f => /\\[([]|\[latex\]|\[\$/i.test(f)));
       let depth = 0; while (paths.every(p => p.length > depth && p[depth] === paths[0][depth])) depth++;
       const title = paths[0].slice(0, depth).pop() || '';
       const deckName = d => { const p = decks.get(d) || ['Deck']; return p.slice(depth).join(' · ') || p[p.length - 1]; };
       return { title: title === 'Default' ? '' : title, types: [...types.values()].filter(t => notes.some(n => n.mid === t.id)),
-        decks: new Map([...used].sort((a, b) => deckName(a).localeCompare(deckName(b), undefined, { numeric: true })).map(d => [d, deckName(d)])), notes, media: await mediaIndex(zip) };
+        decks: new Map([...used].sort((a, b) => deckName(a).localeCompare(deckName(b), undefined, { numeric: true })).map(d => [d, deckName(d)])), notes, math, media: await mediaIndex(zip) };
     } finally { db.close(); }
   }
   async function mediaIndex(zip) {
@@ -101,13 +103,57 @@ const Apkg = (() => {
     };
   }
 
+  // ---------- formulas: every Anki notation becomes \( \) or \[ \] ----------
+  const MATH = /\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]/g;
+  function latexDoc(src) {
+    const t = src.trim().replace(/^\\begin\{(displaymath|math)\}([\s\S]*)\\end\{\1\}$/, '$$$$$2$$$$'), one = t.match(/^(\$\$?)([^$]+)\1$/);
+    if (one) return one[1] === '$$' ? `\\[${one[2]}\\]` : `\\(${one[2]}\\)`;
+    if (t.includes('$')) return t.replace(/\$\$([^$]+)\$\$/g, '\\[$1\\]').replace(/\$([^$]+)\$/g, '\\($1\\)');
+    return /[\\^_]/.test(t) && !/\\[([]/.test(t) ? `\\[${t}\\]` : t;
+  }
+  const normMath = t => t.replace(/\[\$\$\]([\s\S]*?)\[\/\$\$\]/g, '\\[$1\\]').replace(/\[\$\]([\s\S]*?)\[\/\$\]/g, '\\($1\\)').replace(/\[latex\]([\s\S]*?)\[\/latex\]/gi, (_, x) => latexDoc(x));
+  const hasMath = t => /\\\([\s\S]+?\\\)|\\\[[\s\S]+?\\\]/.test(t);
+
+  // ---------- image occlusion ----------
+  const OCC = /\{\{c([\d,]+)::image-occlusion:([\s\S]*?)\}\}/g, has = (list, n) => list.split(',').includes(n);
+  function shapes(text) {
+    return [...text.matchAll(OCC)].map(([, ords, body]) => {
+      const [kind, ...props] = body.match(/(?:\\[\s\S]|[^\\:])+/g) || [], o = { ords, kind };
+      for (const p of props) { const i = p.indexOf('='); if (i > 0) o[p.slice(0, i)] = p.slice(i + 1).replace(/\\([\\:])/g, '$1'); }
+      return o;
+    });
+  }
+  /* 'native' = Anki's own note type, 'addon' = the Image Occlusion Enhanced add-on (masks are separate pictures) */
+  function occlusionKind(type, notes) {
+    if (['Image', 'Question Mask', 'Answer Mask'].every(f => type.fields.includes(f))) return 'addon';
+    return type.cloze && notes.some(n => n.mid === type.id && n.fields.some(f => f.includes('::image-occlusion:'))) ? 'native' : null;
+  }
+  function occlusionItems(type, n) {
+    const f = n.fields.map(x => parse(x || '')), by = name => f[type.fields.indexOf(name)] || { text: '', imgs: [], sounds: [] }, out = [];
+    const card = (id, img, q, a, header, extra) => out.push({ id, q: { ...header, imgs: [img], io: { img, ...q } }, a: { text: '', imgs: [img], sounds: [], io: { img, ...a } }, extra: extra.map(x => x.text).filter(Boolean).slice(0, 2), sounds: extra.flatMap(x => x.sounds) });
+    if (type.io === 'addon') {
+      const img = by('Image').imgs[0], q = by('Question Mask').imgs[0];
+      if (img && q) card(n.guid, img, { mask: q }, { mask: by('Answer Mask').imgs[0] }, by('Header'), [by('Footer'), by('Remarks')]);
+      return out;
+    }
+    const oi = f.findIndex(x => x.text.includes('::image-occlusion:')), ii = f.findIndex((x, i) => i !== oi && x.imgs.length);
+    if (oi < 0 || ii < 0) return out;
+    const all = shapes(f[oi].text), others = f.filter((_, i) => i !== oi && i !== ii);
+    for (const num of new Set(all.flatMap(s => s.ords.split(',')))) {
+      if (num === '0') continue;
+      const marks = all.filter(s => s.kind !== 'text' || !has(s.ords, num)).map(s => ({ s, active: has(s.ords, num) })).filter(m => m.active || m.s.oi === '1' || m.s.kind === 'text');
+      card(`${n.guid}:c${num}`, f[ii].imgs[0], { marks, side: 'q' }, { marks, side: 'a' }, others[0] || { text: '', sounds: [] }, others.slice(1));
+    }
+    return out;
+  }
+
   // ---------- fields ----------
   const BLOCK = /^(BR|DIV|P|LI|TR|UL|OL|H[1-6]|BLOCKQUOTE|TABLE)$/, SKIP = /^(SCRIPT|STYLE|TEMPLATE|IFRAME|OBJECT|NOSCRIPT)$/;
   const tidy = t => t.replace(/[\u200b\ufeff]/g, '').replace(/[ \t\u00a0]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{2,}/g, '\n').trim();
   function parse(html) {
     const sounds = [], imgs = []; let text = '';
     html = html.replace(/\[sound:([^\]]+)\]/g, (_, s) => { sounds.push(s.replace(/&amp;/g, '&')); return ' '; }).replace(/\[anki:[^\]]*\][\s\S]*?\[\/anki:[^\]]*\]/g, ' ');
-    if (!/[<&]/.test(html)) return { text: tidy(html), imgs, sounds };
+    if (!/[<&]/.test(html)) return { text: normMath(tidy(html)), imgs, sounds };
     const walk = n => { for (const c of n.childNodes) {
       if (c.nodeType === 3) text += c.data.replace(/\n/g, ' ');
       else if (c.nodeType === 1 && !SKIP.test(c.tagName.toUpperCase())) {
@@ -120,12 +166,13 @@ const Apkg = (() => {
       }
     } };
     walk(new DOMParser().parseFromString(html, 'text/html').body);
-    return { text: tidy(text), imgs, sounds };
+    return { text: normMath(tidy(text)), imgs, sounds };
   }
   const refs = t => [...t.matchAll(/\{\{([^{}]+)\}\}/g)].map(m => m[1].trim()).filter(x => !/^[/!]/.test(x)).map(x => x.replace(/^[#^]/, '').split(':').pop().trim());
 
   /* Guess which fields hold the question and the answer, from the card template and the content. */
   function guess(type, notes) {
+    if (type.io) return { on: true, q: 0, a: -1 };
     const sample = notes.filter(n => n.mid === type.id).slice(0, 60);
     const stat = type.fields.map((_, i) => { const p = sample.map(n => parse(n.fields[i] || '')); return { text: p.filter(x => x.text).length / sample.length, any: p.filter(x => x.text || x.imgs.length).length / sample.length }; });
     const ix = l => [...new Set(l.map(n => type.fields.indexOf(n)).filter(i => i >= 0))], rest = type.fields.map((_, i) => i);
@@ -137,24 +184,31 @@ const Apkg = (() => {
     return { on: type.fields.length > 1, q, a };
   }
 
-  const CLOZE = /\{\{c(\d+)::([\s\S]*?)(?:::([^}]*?))?\}\}/g;
+  const CLOZE = /\{\{c([\d,]+)::([\s\S]*?)(?:::([^}]*?))?\}\}/g;
   function items(pkg, cfg) {
     const out = [], seen = new Set();
     for (const n of pkg.notes) {
       const c = cfg[n.mid]; if (!c?.on) continue;
-      const type = pkg.types.find(t => t.id === n.mid), get = i => parse(n.fields[i] || '');
+      const type = pkg.types.find(t => t.id === n.mid);
+      if (type.io) { for (const it of occlusionItems(type, n)) out.push({ ...it, did: n.did, mid: n.mid }); continue; }
+      const get = i => parse(n.fields[i] || '');
       const others = n.fields.map((_, i) => i).filter(i => i !== c.q && i !== c.a).map(get);
       const extra = others.map(x => x.text).filter(t => t && t.length < 240 && !/^\d+$/.test(t)).slice(0, 2), sounds = others.flatMap(x => x.sounds);
       const push = it => { const k = JSON.stringify([it.q.text, it.q.imgs, it.q.sounds, it.a.text, it.a.imgs]); if (seen.has(k) || !(it.q.text || it.q.imgs.length || it.q.sounds.length) || !(it.a.text || it.a.imgs.length)) return; seen.add(k); out.push({ ...it, extra, sounds, did: n.did, mid: n.mid }); };
       if (type.cloze) {
         const f = get(c.q);
-        for (const num of new Set([...f.text.matchAll(CLOZE)].map(m => m[1]))) {
-          const ans = [], text = f.text.replace(CLOZE, (_, k, t, hint) => k === num ? (ans.push(t), hint ? `____ (${hint})` : '____') : t);
+        for (const num of new Set([...f.text.matchAll(CLOZE)].flatMap(m => m[1].split(',')).filter(k => k !== '0'))) {
+          const ans = [], text = f.text.replace(CLOZE, (_, k, t, hint, at) => {
+            if (!has(k, num)) return t;
+            const before = f.text.slice(0, at), inMath = ['()', '[]'].some(([o, c]) => before.lastIndexOf('\\' + o) > before.lastIndexOf('\\' + c));
+            ans.push(inMath ? `\\(${t}\\)` : t);
+            return inMath ? `\\boxed{${hint ? `\\text{${hint}}` : '\\,?\\,'}}` : hint ? `____ (${hint})` : '____';
+          });
           push({ id: `${n.guid}:c${num}`, cloze: true, q: { ...f, text }, a: { text: [...new Set(ans)].join(', '), imgs: [], sounds: [] } });
         }
       } else push({ id: n.guid, q: get(c.q), a: get(c.a) });
     }
     return out;
   }
-  return { read, guess, items, parse, DeckError };
+  return { read, guess, items, parse, hasMath, MATH, DeckError };
 })();
