@@ -38,3 +38,7 @@ python3 -m http.server -d docs
 Decks are untrusted input: field HTML is reduced to text before display, and a content security policy blocks inline scripts.
 
 Not affiliated with Anki, AnkiWeb or Duolingo.
+
+## License
+
+[MIT](LICENSE). The libraries in `docs/vendor/` keep their own MIT licences, included next to them. Decks you open remain under their authors' terms.
