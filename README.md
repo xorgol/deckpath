@@ -1,0 +1,35 @@
+# Deckpath
+
+Open any Anki deck and learn it as a path of short, Duolingo-style lessons. Everything runs in the browser: decks are never uploaded, and progress is saved on your device.
+
+- Opens `.apkg` and `.colpkg` files, in both the current and the older Anki formats, with images and audio.
+- Opens links to decks on sites that allow other pages to read their files, such as GitHub. AnkiWeb does not, so download the deck there and open the file.
+- Guesses which fields are the question and the answer, and lets you change them before starting.
+- Picks exercises that suit each card: multiple choice, typing, word tiles, matching, fill-in-the-blank for cloze notes, and show-the-answer cards for long text or images.
+- Schedules reviews at growing intervals, separately from Anki. It does not read or change your Anki progress.
+- Decks opened from a link can be shared as a course link that includes the name, colour and field choices.
+
+## Limits
+
+- Each note is studied in one direction; card templates and their styling are not reproduced.
+- Formatting is reduced to plain text, so formulas appear as source and image occlusion is not supported.
+- Progress stays in one browser and does not sync.
+
+## Development
+
+No build step and no server code:
+
+```bash
+python3 -m http.server -d docs
+```
+
+| Path | Contents |
+|---|---|
+| `docs/apkg.js` | Reads Anki files: zip, database, media, fields |
+| `docs/app.js` | Screens, course building, exercises, review schedule |
+| `docs/vendor/` | [sql.js](https://github.com/sql-js/sql.js) 1.17.0 and [fzstd](https://github.com/101arrowz/fzstd) 0.1.1, both MIT |
+| `tests/` | `make_decks.py` generates test decks; `play.js` plays lessons by clicking |
+
+Decks are untrusted input: field HTML is reduced to text before display, and a content security policy blocks inline scripts.
+
+Not affiliated with Anki, AnkiWeb or Duolingo.
