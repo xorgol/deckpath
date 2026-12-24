@@ -51,7 +51,7 @@ const needMath = () => mathReady ||= new Promise(ok => {
   const load = src => new Promise((y, n) => document.head.append(h('script', { src, onload: y, onerror: n })));
   load('vendor/katex/katex.min.js').then(() => load('vendor/katex/mhchem.min.js')).then(ok, ok);
 });
-async function readDeck(blob) { const pkg = await Apkg.read(blob); if (pkg.math) await needMath(); return pkg; }
+async function readDeck(blob) { const pkg = await (blob.type === Cards.TYPE ? Cards : Apkg).read(blob); if (pkg.math) await needMath(); return pkg; }
 
 /* A picture with its occlusion shapes (or the add-on's mask picture) laid over it. */
 function occluded(pkg, io) {
@@ -80,7 +80,7 @@ let C = null, K = null, session = null;           // C: saved course record, K: 
 const setHue = v => document.documentElement.style.setProperty('--h', v);
 function chrome(tab) {
   session = null; document.body.classList.remove('in-session'); if (dlg.open) dlg.close();
-  $('#brand').textContent = C ? C.title : 'Deckpath'; document.title = C ? `${C.title} – Deckpath` : 'Deckpath – turn an Anki deck into a course'; setHue(C?.hue ?? 264);
+  $('#brand').textContent = C ? C.title : 'Deckpath'; document.title = C ? `${C.title} – Deckpath` : 'Deckpath – turn your flashcards into a course'; setHue(C?.hue ?? 264);
   $('#nav').replaceChildren(...(C && tab ? [['learn', 'Learn', learn], ['review', 'Review', review], ['settings', 'Settings', () => setup(K.pkg)]].map(([k, t, fn]) => h('a', { href: '#', 'aria-current': k === tab ? 'page' : null, onclick: e => { e.preventDefault(); e.stopPropagation(); fn(); } }, t)) : []));
   const n = C ? streak() : 0; $('#stats').textContent = C && tab ? `${count(n, 'day')} · ${C.xp} XP` : '';
 }
@@ -89,12 +89,13 @@ $('.brand').addEventListener('click', e => { e.preventDefault(); history.replace
 async function home(error) {
   C = K = null; chrome();
   const list = (await store('courses', 'readonly', s => s.getAll()).catch(() => [])) || [];
-  const file = h('input', { type: 'file', accept: '.apkg,.colpkg', onchange: e => e.target.files[0] && fromFile(e.target.files[0]) });
-  const drop = h('label.drop', { ondragover: e => { e.preventDefault(); drop.classList.add('over'); }, ondragleave: () => drop.classList.remove('over'), ondrop: e => { e.preventDefault(); drop.classList.remove('over'); const f = e.dataTransfer.files[0]; if (f) fromFile(f); } }, file, h('b', null, 'Choose an Anki deck'), h('span.note', null, 'or drop an .apkg file here'));
+  const file = h('input', { type: 'file', accept: '.apkg,.colpkg,.txt,.csv,.tsv', onchange: e => e.target.files[0] && fromFile(e.target.files[0]) });
+  const drop = h('label.drop', { ondragover: e => { e.preventDefault(); drop.classList.add('over'); }, ondragleave: () => drop.classList.remove('over'), ondrop: e => { e.preventDefault(); drop.classList.remove('over'); const f = e.dataTransfer.files[0]; if (f) fromFile(f); } }, file, h('b', null, 'Choose a deck'), h('span.note', null, 'Anki (.apkg), text or CSV. You can also drop the file here.'));
   const link = h('input.field', { type: 'url', placeholder: 'https://…/deck.apkg', 'aria-label': 'Link to a deck', required: true });
-  show(h('h1', null, 'Turn an Anki deck into a course'), h('p', null, 'Open a deck and learn it as a path of short lessons. The file is read in your browser and never uploaded.'),
+  show(h('h1', null, 'Turn your flashcards into a course'), h('p', null, 'Open an Anki deck or paste a Quizlet set, and learn it as a path of short lessons. Your cards are read in your browser and never uploaded.'),
     error && h('p.err', { role: 'alert' }, error), drop,
     h('form.link', { onsubmit: e => { e.preventDefault(); fromLink(link.value); } }, link, h('button.btn', null, 'Open link')),
+    h('div', { style: 'margin-top:14px' }, btn('Paste from Quizlet or a list', () => paste(), true)),
     h('p.note', null, 'No deck at hand? ', h('a', { href: '#', onclick: e => { e.preventDefault(); fromLink(EXAMPLE); } }, 'Try a Parmesan dialect deck'), ' or find one on ', h('a', { href: 'https://ankiweb.net/shared/decks', target: '_blank', rel: 'noopener' }, 'AnkiWeb'), '.'),
     list.length ? [h('h2', null, 'Your courses'), ...list.sort((a, b) => b.used - a.used).map(c => h('div.course', null,
       h('a', { href: '#', onclick: e => { e.preventDefault(); openCourse(c); } }, c.title, h('span', null, `${count(Object.keys(c.done).length, 'lesson')} done of ${c.lessons}`)),
@@ -115,6 +116,7 @@ async function fromLink(raw, preset) {
     return show(h('h1', null, 'AnkiWeb decks need one extra step'), h('p', null, 'AnkiWeb does not let other sites fetch its decks. Download it there, then open the file here.'),
       h('ol', null, h('li', null, h('a', { href: u.href, target: '_blank', rel: 'noopener' }, 'Open the deck on AnkiWeb'), ' and press Download.'), h('li', null, 'Come back and choose the downloaded .apkg file.')), h('div.row', null, btn('Choose the file', () => home())));
   }
+  if (/(^|\.)quizlet\.com$/.test(u.hostname)) return paste({ quizlet: true });
   await busy(`Downloading from ${u.hostname}…`);
   let blob;
   try { const r = await fetch(u, { credentials: 'omit', referrerPolicy: 'no-referrer' }); if (!r.ok) return home(`${u.hostname} answered with an error (${r.status}). Check the link.`); blob = await r.blob(); }
@@ -125,11 +127,18 @@ const fromFile = f => open_(f, f.name);
 async function open_(blob, filename, url, preset) {
   await busy('Reading the deck…');
   try {
+    if (blob.type !== Cards.TYPE && !/\.(apkg|colpkg)$/i.test(filename) && new TextDecoder().decode(await blob.slice(0, 2).arrayBuffer()) !== 'PK') {
+      const text = await Cards.decode(blob), title = filename.replace(/\.\w+$/, '').replace(/_/g, ' '), seps = text && Cards.detect(text);
+      if (text === null) throw new Apkg.DeckError('This is not a deck. Choose an Anki deck (.apkg), or a text or CSV file.');
+      if (!url) return paste({ text, title });
+      if (!seps) throw new Apkg.DeckError('No cards were found in this file. Each line needs a term and a definition, separated by a tab or a comma.');
+      blob = Cards.pack(title || 'My cards', Cards.parse(text, seps));
+    }
     const pkg = await readDeck(blob), base = filename.replace(/\.(apkg|colpkg)$/i, '').replace(/_/g, ' ') || 'My deck';
     const id = `${pkg.title || base}|${pkg.types.map(t => t.id).sort().join()}`, old = await store('courses', 'readonly', s => s.get(id)).catch(() => null);
     const cfg = Object.fromEntries(pkg.types.map(t => [t.id, Apkg.guess(t, pkg.notes)]));
     C = old || { id, title: preset?.title || pkg.title || base, hue: preset?.hue ?? 264, cfg, done: {}, srs: {}, xp: 0, streak: 0, last: '', lessons: 0 };
-    for (const [k, v] of Object.entries(cfg)) C.cfg[k] ||= v;
+    for (const [k, v] of Object.entries(cfg)) if (!C.cfg[k] || pkg.text && Math.max(C.cfg[k].q, C.cfg[k].a) >= pkg.types[0].fields.length) C.cfg[k] = v;
     if (!old && preset?.f) for (const [m, q, a] of preset.f) { const t = pkg.types.find(x => x.id === m); if (t) C.cfg[m] = q === '' ? { ...cfg[m], on: false } : t.fields[+q] != null && (t.cloze || t.fields[+a] != null) ? { on: true, q: +q, a: t.cloze ? -1 : +a } : cfg[m]; }
     C.url = url || C.url; C.used = Date.now(); K = { pkg };
     try { await store('files', 'readwrite', s => s.put(blob, C.id)); K.kept = true; } catch { K.kept = false; }
@@ -140,6 +149,53 @@ async function openCourse(c) {
   await busy('Opening your course…');
   try { const blob = await store('files', 'readonly', s => s.get(c.id)); if (!blob) return home('The file of this course is no longer in this browser. Open the deck again: your progress is kept.'); C = c; C.used = Date.now(); K = { pkg: await readDeck(blob), kept: true }; build(); saveCourse(); learn(); }
   catch (e) { console.error(e); home(explain(e)); }
+}
+
+// ---------- pasted text ----------
+let draft = null;                                 // what was pasted last, to go back and correct it
+const unescape_ = s => s.replace(/\\t/g, '\t').replace(/\\n/g, '\n');
+const quizletSteps = () => h('ol', null, h('li', null, 'Open your set on Quizlet.'), h('li', null, 'In the ⋯ menu, choose Export.'), h('li', null, 'Press Copy text, then paste it here.'));
+function paste({ text = '', title = '', col = '', row = '', quizlet } = {}) {
+  C = K = null; chrome();
+  const area = h('textarea.field', { rows: 9, 'aria-label': 'Your cards', placeholder: 'casa\thouse\ncane\tdog', spellcheck: 'false' }), name = h('input.field', { value: title, maxlength: 80, placeholder: 'My cards' });
+  area.value = text;
+  const out = h('div', { role: 'status' }), msg = h('p.err', { role: 'alert' }), go = h('button.btn', null, 'Continue'); let found = null, timer;
+  const choice_ = (label, value, opts) => {       // a menu of separators with a free field for any other
+    const known = !value || opts.some(o => o[0] === value), other = h('input.field', { 'aria-label': `${label}: other`, value: known ? '' : value.replace(/\t/g, '\\t').replace(/\n/g, '\\n'), hidden: known, oninput: () => draw() });
+    const sel = h('select', { onchange: () => { other.hidden = sel.value !== 'other'; if (!other.hidden) other.focus(); draw(); } }, [['', 'Detect'], ...opts, ['other', 'Other…']].map(([v, t]) => h('option', { value: v, selected: v === (known ? value : 'other') }, t)));
+    return { el: h('div', null, h('label.f', null, label, sel), other), get: () => sel.value === 'other' ? unescape_(other.value) : sel.value };
+  };
+  const cs = choice_('Between term and definition', col, [['\t', 'Tab'], [',', 'Comma'], [';', 'Semicolon'], [' - ', 'Dash']]), rs = choice_('Between cards', row, [['\n', 'New line'], [';', 'Semicolon']]);
+  function draw() {
+    found = null; msg.textContent = ''; const t = area.value;
+    if (!t.trim()) return out.replaceChildren();
+    if (/^\s*(https?:\/\/)?(www\.)?quizlet\.com\/\S*\s*$/i.test(t)) return out.replaceChildren(h('p.err', null, 'That is a link. Quizlet does not let other sites read its sets, so copy the text of the set instead.'));
+    const auto = Cards.detect(t), seps = { col: cs.get() || auto?.col, row: rs.get() || auto?.row || '\n' };
+    const d = seps.col && seps.col !== seps.row ? Cards.parse(t, seps) : null;
+    if (!d?.rows.length) return out.replaceChildren(h('p.err', null, 'No cards found yet. Check what separates the term from the definition.'));
+    found = d;
+    out.replaceChildren(h('p', null, h('b', null, `${count(d.rows.length, 'card')} found`), d.joined ? `. ${count(d.joined, 'line')} without a separator ${d.joined === 1 ? 'was' : 'were'} added to the card before.` : ''),
+      ...d.rows.slice(0, 3).map(r => h('div.ex', null, h('div', null, r[0]), h('div', null, r.slice(1).filter(Boolean).join(' · ')))));
+  }
+  area.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(draw, 150); });
+  const submit = async e => {
+    e.preventDefault(); clearTimeout(timer); draw();
+    if (!found) { if (!area.value.trim()) msg.textContent = 'Paste your cards first.'; return; }
+    draft = { text: area.value, title: name.value, col: cs.get(), row: rs.get() };
+    const base = name.value.trim() || 'My cards', ids = async b => new Set((await Cards.read(b)).notes.map(n => n.guid)); let blob = Cards.pack(base, found), n = 1;
+    const mine = await ids(blob), title = () => n > 1 ? `${base} ${n}` : base;
+    for (;; n++) {                                // the same name updates a course, unless its cards are all different
+      const old = await store('files', 'readonly', s => s.get(`${title()}|text`)).catch(() => null);
+      if (!old || [...await ids(old)].some(x => mine.has(x))) break;
+    }
+    if (n > 1) blob = Cards.pack(title(), found);
+    open_(blob, title());
+  };
+  show(h('h1', null, 'Paste your cards'), quizlet && h('p', null, 'Quizlet does not let other sites read its sets, but you can copy the text of a set you created.'),
+    h('details', { open: !!quizlet }, h('summary', null, 'How to copy a set from Quizlet'), quizletSteps(), h('p.note', null, 'Quizlet only exports sets you created, without their pictures.')),
+    h('p.note', null, 'Lists and spreadsheet cells work too: one card per line, term first.'),
+    h('form', { onsubmit: submit }, area, h('div.two', null, cs.el, rs.el), out, h('label.f', null, 'Course name', name), h('p.note', null, 'To update a set you already added, use the same name. Your progress is kept.'), msg, h('div.row', { style: 'margin-top:20px' }, go, btn('Cancel', () => home(), true))));
+  draw(); if (!text) area.focus({ preventScroll: true });
 }
 
 // ---------- setup ----------
@@ -166,7 +222,7 @@ function setup(pkg) {
   };
   show(h('h1', null, K.units ? 'Course settings' : 'Check how your cards will be used'), h('p.note', null, `${count(pkg.notes.length, 'note')} found. The examples show what you will be asked and the expected answer.`),
     blocks, h('label.f', null, 'Course name', title), h('div', null, h('b', null, 'Colour'), hues), msg,
-    h('div.row', { style: 'margin-top:26px' }, btn(K.units ? 'Save changes' : 'Create my course', go), K.units ? btn('Cancel', learn, true) : btn('Choose another deck', () => home(), true)),
+    h('div.row', { style: 'margin-top:26px' }, btn(K.units ? 'Save changes' : 'Create my course', go), K.units ? btn('Cancel', learn, true) : pkg.text && draft ? btn('Back to the text', () => paste(draft), true) : btn('Choose another deck', () => home(), true)),
     K.units && C.url && h('div', { style: 'margin-top:34px' }, h('h2', null, 'Share this course'), h('p.note', null, 'Anyone with this link gets the same deck, name, colour and settings. Progress is not shared.'), h('input.field', { readonly: true, value: shareLink(), 'aria-label': 'Course link', onfocus: e => e.target.select() })));
 }
 function shareLink() {
